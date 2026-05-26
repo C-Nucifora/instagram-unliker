@@ -8,13 +8,15 @@ Setup:
     export IG_PASSWORD=your_password
 
 Usage:
-    python unlike.py              # process all likes
+    python unlike.py              # process all likes; runs until done or Ctrl-C
     python unlike.py --dry-run    # list likes without unliking
     python unlike.py --limit 50   # only unlike 50 posts this run
 
 Notes:
   - Instagram aggressively rate-limits unlike actions. The script sleeps
     between calls and pauses longer every batch to stay under the radar.
+    On rate-limit errors it waits and resumes instead of exiting.
+  - Press Ctrl-C at any time to stop; progress is saved to unliked.json.
   - Session credentials are cached in session.json so 2FA / checkpoint
     challenges only need to be solved once.
   - State is persisted in unliked.json so re-runs skip already-processed
@@ -29,6 +31,7 @@ import os
 import random
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from instagrapi import Client
@@ -50,6 +53,18 @@ MIN_DELAY = 4.0
 MAX_DELAY = 9.0
 BATCH_SIZE = 25
 BATCH_PAUSE = (60, 120)  # long pause between batches (seconds)
+RATE_LIMIT_SLEEP = 15 * 60  # how long to wait when IG rate-limits us
+
+
+def log(msg: str) -> None:
+    """Timestamped stdout line, flushed so progress shows live."""
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def sleep_with_notice(seconds: float, reason: str) -> None:
+    """Sleep but announce it first so the user knows the script is alive."""
+    log(f"Sleeping {seconds:.0f}s — {reason}")
+    time.sleep(seconds)
 
 
 def _login_with_2fa(cl: Client, username: str, password: str) -> None:
@@ -63,17 +78,21 @@ def _login_with_2fa(cl: Client, username: str, password: str) -> None:
 def login(username: str, password: str) -> Client:
     cl = Client()
     if SESSION_FILE.exists():
+        log("Found cached session, attempting to reuse...")
         try:
             cl.load_settings(SESSION_FILE)
             _login_with_2fa(cl, username, password)
             cl.get_timeline_feed()  # validate session
+            log("Cached session is valid — logged in.")
             return cl
-        except (LoginRequired, ClientError):
-            print("Cached session invalid, logging in fresh...", file=sys.stderr)
+        except (LoginRequired, ClientError) as e:
+            log(f"Cached session invalid ({e.__class__.__name__}); logging in fresh.")
             SESSION_FILE.unlink(missing_ok=True)
             cl = Client()
+    log("Performing fresh login...")
     _login_with_2fa(cl, username, password)
     cl.dump_settings(SESSION_FILE)
+    log("Login successful; session cached to session.json.")
     return cl
 
 
@@ -88,14 +107,27 @@ def save_state(processed: set[str]) -> None:
 
 
 def iter_liked_media(cl: Client):
-    """Yield liked media one page at a time via the private feed/liked endpoint."""
+    """Yield liked media one page at a time via the private feed/liked endpoint.
+
+    Retries the page fetch on rate-limit errors so the run survives IG throttling.
+    """
     max_id = None
+    page = 0
     while True:
+        page += 1
         params = {}
         if max_id:
             params["max_id"] = max_id
-        result = cl.private_request("feed/liked/", params=params)
+        log(f"Fetching liked-feed page {page}{f' (cursor {max_id})' if max_id else ''}...")
+        while True:
+            try:
+                result = cl.private_request("feed/liked/", params=params)
+                break
+            except (PleaseWaitFewMinutes, RateLimitError) as e:
+                log(f"Rate-limited while fetching page {page} ({e}).")
+                sleep_with_notice(RATE_LIMIT_SLEEP, "cooling off before retrying page fetch")
         items = result.get("items") or []
+        log(f"Page {page} returned {len(items)} item(s); more_available={bool(result.get('more_available'))}.")
         if not items:
             return
         for item in items:
@@ -119,56 +151,83 @@ def main() -> int:
         print("Set IG_USERNAME and IG_PASSWORD env vars.", file=sys.stderr)
         return 2
 
-    print(f"Logging in as {username}...")
+    log(f"Logging in as {username}...")
     cl = login(username, password)
 
     processed = load_state()
-    count = 0
+    log(f"Loaded state: {len(processed)} media already processed in previous runs.")
+    if args.dry_run:
+        log("Dry-run mode: no unlikes will actually be sent.")
+    if args.limit:
+        log(f"Run limit: {args.limit} unlikes.")
+    else:
+        log("No run limit set — will keep going until done or interrupted (Ctrl-C).")
+
+    count = 0      # actions this run
+    skipped = 0    # already-processed items seen this run
     batch = 0
+    interrupted = False
 
     try:
         for media in iter_liked_media(cl):
             mid = str(media.id)
             if mid in processed:
+                skipped += 1
+                if skipped % 50 == 0:
+                    log(f"Skipped {skipped} already-processed items so far.")
                 continue
 
             label = f"{media.user.username}/{media.code}"
             if args.dry_run:
-                print(f"[dry-run] would unlike {label}")
+                log(f"[dry-run] would unlike {label}")
                 processed.add(mid)
                 count += 1
             else:
-                try:
-                    cl.media_unlike(media.id)
-                    processed.add(mid)
-                    count += 1
-                    batch += 1
-                    print(f"[{count}] unliked {label}")
-                except (PleaseWaitFewMinutes, RateLimitError) as e:
-                    print(f"Rate limited ({e}); sleeping 15 min and stopping batch.")
-                    save_state(processed)
-                    time.sleep(15 * 60)
-                    return 1
-                except ClientError as e:
-                    print(f"Skipping {label}: {e}")
-                    processed.add(mid)
+                while True:
+                    try:
+                        cl.media_unlike(media.id)
+                        processed.add(mid)
+                        count += 1
+                        batch += 1
+                        log(f"[{count}] unliked {label} (id={mid})")
+                        break
+                    except (PleaseWaitFewMinutes, RateLimitError) as e:
+                        log(f"Rate-limited on {label} ({e}). Saving progress and cooling off.")
+                        save_state(processed)
+                        sleep_with_notice(RATE_LIMIT_SLEEP, "Instagram rate limit — will retry this item")
+                        log("Resuming after rate-limit cooldown.")
+                        # loop retries the same media
+                    except ClientError as e:
+                        log(f"Skipping {label}: {e}")
+                        processed.add(mid)
+                        break
 
-                time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
+                delay = random.uniform(MIN_DELAY, MAX_DELAY)
+                log(f"Waiting {delay:.1f}s before next action...")
+                time.sleep(delay)
                 if batch >= BATCH_SIZE:
                     pause = random.uniform(*BATCH_PAUSE)
-                    print(f"Batch of {BATCH_SIZE} done — pausing {pause:.0f}s.")
+                    log(f"Batch of {BATCH_SIZE} done — saving progress and pausing.")
                     save_state(processed)
-                    time.sleep(pause)
+                    sleep_with_notice(pause, "long inter-batch pause to avoid rate limits")
                     batch = 0
 
             if args.limit and count >= args.limit:
-                print(f"Hit limit of {args.limit}.")
+                log(f"Hit run limit of {args.limit}.")
                 break
+    except KeyboardInterrupt:
+        interrupted = True
+        log("Interrupted by user (Ctrl-C). Saving progress and exiting...")
     finally:
         save_state(processed)
+        log(f"State saved to {STATE_FILE.name}.")
 
-    print(f"Done. Processed {count} media this run; {len(processed)} total recorded.")
-    return 0
+    status = "interrupted" if interrupted else "complete"
+    log(
+        f"Run {status}. Unliked {count} this run; skipped {skipped} already-done; "
+        f"{len(processed)} total recorded."
+    )
+    return 130 if interrupted else 0
 
 
 if __name__ == "__main__":
