@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.env
+
+# Local session cache — contains auth cookies/tokens
+session.json
+
+# Local run state
+unliked.json
+
+.DS_Store
+.idea/
+.vscode/
