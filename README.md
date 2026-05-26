@@ -11,6 +11,8 @@ pip install -r requirements.txt
 
 ## Configure
 
+Either set environment variables:
+
 ```sh
 export IG_USERNAME=your_username
 export IG_PASSWORD=your_password
@@ -18,12 +20,25 @@ export IG_PASSWORD=your_password
 export IG_2FA_CODE=123456
 ```
 
+…or put the same keys in a JSON config file and pass it with `--config`:
+
+```json
+{
+    "IG_USERNAME": "your_username",
+    "IG_PASSWORD": "your_password",
+    "IG_2FA_CODE": "123456"
+}
+```
+
+Environment variables take precedence over values from the config file.
+
 ## Usage
 
 ```sh
-python unlike.py              # process all likes
-python unlike.py --dry-run    # list likes without unliking
-python unlike.py --limit 50   # only unlike 50 posts this run
+python unlike.py                    # process all likes
+python unlike.py --dry-run          # list likes without unliking
+python unlike.py --limit 50         # only unlike 50 posts this run
+python unlike.py --config cfg.json  # load credentials from a JSON file
 ```
 
 ## Notes
