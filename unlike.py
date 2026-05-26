@@ -11,6 +11,15 @@ Usage:
     python unlike.py              # process all likes; runs until done or Ctrl-C
     python unlike.py --dry-run    # list likes without unliking
     python unlike.py --limit 50   # only unlike 50 posts this run
+    python unlike.py --config cfg.json  # load IG_USERNAME / IG_PASSWORD / IG_2FA_CODE from JSON
+
+Config file format (JSON object, all keys optional):
+    {
+        "IG_USERNAME": "your_username",
+        "IG_PASSWORD": "your_password",
+        "IG_2FA_CODE": "123456"
+    }
+Environment variables take precedence over values in the config file.
 
 Notes:
   - Instagram aggressively rate-limits unlike actions. The script sleeps
@@ -143,13 +152,43 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="list without unliking")
     ap.add_argument("--limit", type=int, default=0, help="max unlikes this run (0 = no cap)")
+    ap.add_argument(
+        "--config",
+        type=Path,
+        help="path to JSON config file with IG_USERNAME / IG_PASSWORD / IG_2FA_CODE "
+             "(env vars override values from the file)",
+    )
     args = ap.parse_args()
 
-    username = os.environ.get("IG_USERNAME")
-    password = os.environ.get("IG_PASSWORD")
+    file_cfg: dict[str, str] = {}
+    if args.config:
+        if not args.config.exists():
+            print(f"Config file not found: {args.config}", file=sys.stderr)
+            return 2
+        try:
+            loaded = json.loads(args.config.read_text())
+        except json.JSONDecodeError as e:
+            print(f"Config file is not valid JSON: {e}", file=sys.stderr)
+            return 2
+        if not isinstance(loaded, dict):
+            print("Config file must contain a JSON object.", file=sys.stderr)
+            return 2
+        file_cfg = {str(k): str(v) for k, v in loaded.items() if v is not None}
+        log(f"Loaded config from {args.config} ({len(file_cfg)} key(s)).")
+
+    def cfg(key: str) -> str | None:
+        return os.environ.get(key) or file_cfg.get(key)
+
+    username = cfg("IG_USERNAME")
+    password = cfg("IG_PASSWORD")
     if not username or not password:
-        print("Set IG_USERNAME and IG_PASSWORD env vars.", file=sys.stderr)
+        print(
+            "Set IG_USERNAME and IG_PASSWORD via env vars or --config file.",
+            file=sys.stderr,
+        )
         return 2
+    if file_cfg.get("IG_2FA_CODE") and not os.environ.get("IG_2FA_CODE"):
+        os.environ["IG_2FA_CODE"] = file_cfg["IG_2FA_CODE"]
 
     log(f"Logging in as {username}...")
     cl = login(username, password)
